@@ -6,7 +6,7 @@ BASE="${1:-http://127.0.0.1:8080}"
 
 step() { printf '\n\033[1;36m== %s\033[0m\n' "$*"; }
 post() {
-  curl -sS -o /tmp/gw-body -w '%{http_code} %{time_total}' -X POST "$BASE/secure-inquiry" \
+  curl -sS -o /tmp/gw-body -w '%{http_code} %{time_total}\n' -X POST "$BASE/secure-inquiry" \
     -H 'Content-Type: application/json' -d "$1" > /tmp/gw-meta
   read -r code secs < /tmp/gw-meta
   printf 'HTTP %s in %ss\n' "$code" "$secs"
