@@ -3,15 +3,23 @@
  * `<REDACTED: TYPE>` before a message leaves this service.
  *
  * Design choices (see docs/SECURITY.md):
- * - Over-redaction beats leaking: any 13–19 digit run (spaces/dashes allowed)
- *   is treated as a card, without requiring a valid Luhn checksum, because a
- *   mistyped card number is still sensitive. Standard groupings are matched
- *   first so a card never swallows the digits of an SSN written next to it.
- * - Evasion resistance: input is NFKC-normalized (fullwidth digits such as
- *   "１２３" become "123") and invisible format characters (zero-width
- *   spaces, joiners, soft hyphens, BOM) are removed before matching.
- * - ReDoS safety: no ambiguous nested quantifiers (no exponential backtracking),
- *   and the request schema caps input length. A test checks worst-case timing.
+ * - Over-redaction beats leaking: any 13–19 digit run is treated as a card,
+ *   without requiring a valid Luhn checksum, because a mistyped card number is
+ *   still sensitive. Any 9 digits grouped 3-2-4 (or not grouped) are an SSN,
+ *   even when that also looks like a ZIP+4 code.
+ * - Separators: digit groups may be split by 1–3 spaces, dots, dashes
+ *   (including Unicode hyphens, en/em dashes and minus), slashes or
+ *   underscores, each one independent of the others.
+ * - Evasion resistance: input is NFKC-normalized (fullwidth "１２３" becomes
+ *   "123"), invisible format characters (zero-width spaces, joiners, soft
+ *   hyphens, bidi controls, BOM) are removed, and every Unicode decimal digit
+ *   (Arabic-Indic "١٢٣", Devanagari "१२३", ...) is mapped to ASCII.
+ * - Standard card groupings are matched first so a card never swallows the
+ *   digits of an SSN written next to it.
+ * - ReDoS safety: every repetition is bounded, so each match attempt does a
+ *   bounded amount of work and the whole scan is linear in the input length.
+ *   Callers must cap the length of the *normalized* text (normalization can
+ *   make a string several times longer). Timing tests cover worst cases.
  */
 
 export type RedactionType = "EMAIL" | "CREDIT_CARD" | "SSN";
@@ -21,53 +29,93 @@ export interface SanitizeResult {
   redactions: Record<RedactionType, number>;
 }
 
-// Invisible characters that can be hidden inside a number or an email to
-// split it so a regex no longer matches, while it still reads the same.
-// Unicode "Cf" (format) covers zero-width space/joiners, BOM, soft hyphen,
-// bidi controls, word joiner, etc.
+// Unicode "Cf" (format): zero-width space/joiners, BOM, soft hyphen, bidi
+// controls, word joiner, etc. Hidden inside a number or an email, they split
+// it so a regex no longer matches while it still reads the same.
 const INVISIBLE = /\p{Cf}/gu;
 
-// Email: local part, "@", one or more dot-separated domain labels and a TLD.
-// Each label is a single character class followed by a literal dot, so the
-// regex cannot backtrack exponentially.
-const EMAIL =
-  /[\p{L}\p{N}!#$%&'*+/=?^_`{|}~-]+(?:\.[\p{L}\p{N}!#$%&'*+/=?^_`{|}~-]+)*\s*(?:@|\(at\)|\[at\])\s*(?:[\p{L}\p{N}-]+\.)+\p{L}{2,}/giu;
+// Any decimal digit in any script that is not ASCII 0-9.
+const NON_ASCII_DIGIT = /(?![0-9])\p{Nd}/gu;
+const DECIMAL_DIGIT = /^\p{Nd}$/u;
+const digitCache = new Map<string, string>();
 
-// Cards, pass 1: contiguous 13–19 digits, or the standard groupings
-// 4-4-4-4 (Visa, Mastercard, Discover), 4-4-4-4-3 (19 digits) and 4-6-4/4-6-5
-// (Diners, Amex), with space or dash separators, not touching other digits.
-// The optional 19-digit tail is only taken when no more digits follow, so in
-// "4111 1111 1111 1111 123-45-6789" the "123" stays with the SSN.
-const CREDIT_CARD =
-  /(?<!\d)(?:\d{13,19}|\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{4}(?:[ -]\d{3}(?![-. ]?\d))?|\d{4}[ -]\d{6}[ -]\d{4,5})(?!\d)/g;
+/** Maps a Unicode decimal digit to "0"–"9". Unicode digits come in runs of ten. */
+function toAsciiDigit(char: string): string {
+  const cached = digitCache.get(char);
+  if (cached !== undefined) return cached;
+  const code = char.codePointAt(0) ?? 0;
+  let start = code;
+  while (DECIMAL_DIGIT.test(String.fromCodePoint(start - 1))) start -= 1;
+  const ascii = String((code - start) % 10);
+  digitCache.set(char, ascii);
+  return ascii;
+}
 
-// SSN: 9 digits, either as AAA-GG-SSSS (dash, space or dot separators, used
-// consistently) or as a bare run of 9 digits, not touching other digits.
-const SSN = /(?<!\d)\d{3}([-. ]?)\d{2}\1\d{4}(?!\d)/g;
+// Separator between digit groups: 1–3 of space, dot, dash-like, slash or underscore.
+const SEP = String.raw`[\s.\-‐-―−\/_]{1,3}`;
 
-// Cards, pass 2 (safety net, after SSNs): any other 13–19 digit run with
-// single spaces or dashes in unusual places, e.g. "41 11 11 11 11 11 11 11".
-const CREDIT_CARD_LOOSE = /(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)/g;
+// --- Email -------------------------------------------------------------------
+// Local part ("."-separated atoms), an "@" (or "(at)", "[at]", " at "), then
+// 1–8 domain labels and a TLD. Dots may also be written " . ", "(dot)",
+// "[dot]" or " dot ". Every quantifier is bounded (RFC limits: 64 for the
+// local part, 63 per label).
+const ATOM = String.raw`[\p{L}\p{N}!#%&'*+=?^_{|}~\-]{1,64}`;
+const LABEL = String.raw`[\p{L}\p{N}\-]{1,63}`;
+const DOT = String.raw`(?:\.|\s{1,3}\.\s{1,3}|\s{0,3}[(\[]dot[)\]]\s{0,3}|\s{1,3}dot\s{1,3})`;
+const AT = String.raw`(?:\s{0,3}@\s{0,3}|\s{0,3}[(\[]at[)\]]\s{0,3}|\s{1,3}at\s{1,3})`;
+const EMAIL = new RegExp(
+  String.raw`${ATOM}(?:${DOT}${ATOM}){0,8}${AT}(?:${LABEL}${DOT}){1,8}\p{L}{2,24}(?![\p{L}\p{N}])`,
+  "giu",
+);
 
-const PATTERNS: readonly [RedactionType, RegExp][] = [
+// The plain-word forms must come together ("jane at example dot com"), or
+// "I am at home dot" style text with only " at " would look like an email.
+// With "@", "(at)" or "[at]", any dot form is enough.
+function looksLikeEmail(match: string): boolean {
+  return /[@([]/.test(match) || /\sdot\s/i.test(match);
+}
+
+// --- Cards -------------------------------------------------------------------
+// Pass 1: contiguous 13–19 digits, or the standard groupings 4-4-4-4
+// (Visa, Mastercard, Discover), 4-4-4-4-3 (19 digits) and 4-6-4 / 4-6-5
+// (Diners, Amex). The optional 19-digit tail is only taken when no more
+// digits follow, so in "4111 1111 1111 1111 123-45-6789" the "123" stays
+// with the SSN.
+const CREDIT_CARD = new RegExp(
+  String.raw`(?<!\d)(?:\d{13,19}|\d{4}${SEP}\d{4}${SEP}\d{4}${SEP}\d{4}(?:${SEP}\d{3}(?!(?:${SEP})?\d))?|\d{4}${SEP}\d{6}${SEP}\d{4,5})(?!\d)`,
+  "g",
+);
+
+// Pass 2 (safety net, after SSNs): any other 13–19 digits with separators
+// in unusual places, e.g. "41 11 11 11 11 11 11 11".
+const CREDIT_CARD_LOOSE = new RegExp(String.raw`(?<!\d)\d(?:(?:${SEP})?\d){12,18}(?!\d)`, "g");
+
+// --- SSN ---------------------------------------------------------------------
+// 9 digits as AAA-GG-SSSS, each separator optional and independent
+// ("123-45 6789", "12345-6789"), not touching other digits.
+const SSN = new RegExp(String.raw`(?<!\d)\d{3}(?:${SEP})?\d{2}(?:${SEP})?\d{4}(?!\d)`, "g");
+
+const PATTERNS: readonly [RedactionType, RegExp, ((match: string) => boolean)?][] = [
   // Order matters: emails first (they may contain digits), then well-formed
-  // card numbers, then 9-digit SSNs, then loosely grouped card numbers.
-  ["EMAIL", EMAIL],
+  // card numbers, then SSNs, then loosely grouped card numbers.
+  ["EMAIL", EMAIL, looksLikeEmail],
   ["CREDIT_CARD", CREDIT_CARD],
   ["SSN", SSN],
   ["CREDIT_CARD", CREDIT_CARD_LOOSE],
 ];
 
+/** NFKC, invisible characters removed, all decimal digits as ASCII. */
 export function normalize(input: string): string {
-  return input.normalize("NFKC").replace(INVISIBLE, "");
+  return input.normalize("NFKC").replace(INVISIBLE, "").replace(NON_ASCII_DIGIT, toAsciiDigit);
 }
 
 export function sanitize(input: string): SanitizeResult {
   const redactions: Record<RedactionType, number> = { EMAIL: 0, CREDIT_CARD: 0, SSN: 0 };
   let sanitized = normalize(input);
 
-  for (const [type, pattern] of PATTERNS) {
-    sanitized = sanitized.replace(pattern, () => {
+  for (const [type, pattern, accept] of PATTERNS) {
+    sanitized = sanitized.replace(pattern, (match) => {
+      if (accept && !accept(match)) return match;
       redactions[type] += 1;
       return `<REDACTED: ${type}>`;
     });
@@ -75,4 +123,3 @@ export function sanitize(input: string): SanitizeResult {
 
   return { sanitized, redactions };
 }
-

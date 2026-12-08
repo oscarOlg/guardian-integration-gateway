@@ -7,7 +7,7 @@ import type { AuditLog, AuditOutcome } from "./audit-store.js";
 import { CircuitOpenError, type CircuitBreaker } from "./circuit-breaker.js";
 import type { Logger } from "./logger.js";
 import type { AiClient } from "./mock-ai.js";
-import { sanitize } from "./sanitizer.js";
+import { normalize, sanitize } from "./sanitizer.js";
 
 export const FALLBACK_MESSAGE = "Service Busy";
 export const MAX_MESSAGE_LENGTH = 4000;
@@ -26,8 +26,39 @@ const inquirySchema = z.strictObject({
   userId: z
     .string()
     .regex(/^[A-Za-z0-9_-]{1,64}$/, "userId must be 1-64 letters, digits, '_' or '-'"),
-  message: z.string().trim().min(1, "message is required").max(MAX_MESSAGE_LENGTH),
+  message: z
+    .string()
+    .trim()
+    .min(1, "message is required")
+    .max(MAX_MESSAGE_LENGTH, `message must be at most ${MAX_MESSAGE_LENGTH} characters`)
+    // Unicode normalization can make text several times longer (one "㍿"
+    // becomes 4 letters), so the limit also applies to what the sanitizer scans.
+    .refine((message) => normalize(message).length <= MAX_MESSAGE_LENGTH, {
+      error: `message must be at most ${MAX_MESSAGE_LENGTH} characters after Unicode normalization`,
+    }),
 });
+
+/**
+ * Error messages for a 400 response. Zod's default messages can quote the
+ * input (an unknown key's name, for example "Unrecognized key: \"jane@x.com\""),
+ * so only messages written in this file are returned.
+ */
+function publicIssueMessage(issue: z.core.$ZodIssue): string {
+  switch (issue.code) {
+    case "unrecognized_keys":
+      return "Unknown fields are not allowed";
+    case "invalid_type":
+      return "Wrong type or missing";
+    case "too_small":
+    case "too_big":
+    case "invalid_format":
+    case "custom":
+      // Messages defined in inquirySchema above; none of them include input.
+      return issue.message;
+    default:
+      return "Invalid value";
+  }
+}
 
 export function createApp({ ai, breaker, audit, logger, rateLimitPerMinute = 60 }: AppDeps): Express {
   const app = express();
@@ -74,10 +105,11 @@ export function createApp({ ai, breaker, audit, logger, rateLimitPerMinute = 60 
         res.status(400).json({
           requestId,
           error: "Invalid request body",
-          // Field paths and rule messages only, never the submitted values.
+          // Known field paths and fixed messages only, never submitted values
+          // (unknown keys are reported without their names).
           details: parsed.error.issues.map((issue) => ({
-            field: issue.path.join("."),
-            message: issue.message,
+            field: issue.code === "unrecognized_keys" ? "" : issue.path.join("."),
+            message: publicIssueMessage(issue),
           })),
         });
         return;

@@ -14,12 +14,25 @@ describe("sanitize: emails", () => {
     ["jane (at) example.com", E],
     ["jane [at] example.com", E],
     ["jane @ example.com", E],
+    // Code review: spaced-out and spelled-out forms.
+    ["john . doe @ example . com", E],
+    ["john at example dot com", E],
+    ["john (dot) doe [at] example (dot) co (dot) uk", E],
+    ["mail jane@example.com. Next sentence", `mail ${E}. Next sentence`],
     ["two: a@b.io, c@d.io", `two: ${E}, ${E}`],
   ])("redacts %j", (input, expected) => {
     expect(sanitize(input).sanitized).toBe(expected);
   });
 
-  it.each(["@handle on social", "price is 5 @ store", "user@localhost", "a@b"])(
+  it.each([
+    "@handle on social",
+    "price is 5 @ store",
+    "user@localhost",
+    "a@b",
+    "I am at home. Call me later",
+    "meet me at the station dot",
+    "look at example.com for details",
+  ])(
     "leaves %j untouched",
     (input) => {
       expect(sanitize(input).sanitized).toBe(input);
@@ -41,6 +54,14 @@ describe("sanitize: credit cards", () => {
     ["4111 1111 1111 1111 123", C], // 4-4-4-4-3
     ["3056 930902 5904", C], // Diners 4-6-4
     ["41 11 11 11 11 11 11 11", C], // unusual grouping: safety-net pass
+    // Code review: separators beyond a single space or "-".
+    ["4111.1111.1111.1111", C],
+    ["4111–1111–1111–1111", C], // en dash
+    ["4111  1111  1111  1111", C], // double spaces
+    ["4111 - 1111 - 1111 - 1111", C],
+    ["4111/1111/1111/1111", C],
+    ["4111_1111_1111_1111", C],
+    ["4111\n1111\n1111\n1111", C], // across lines
   ])("redacts %j", (input, expected) => {
     expect(sanitize(input).sanitized).toBe(expected);
   });
@@ -61,6 +82,16 @@ describe("sanitize: SSNs", () => {
     ["123.45.6789", S],
     ["123456789", S], // 9 bare digits
     ["ssn:123456789.", `ssn:${S}.`],
+    // Security review: separators no longer have to match each other.
+    ["123-45 6789", S],
+    ["123 45-6789", S],
+    ["12345-6789", S],
+    ["123-456789", S],
+    // Code review: dots, Unicode dashes, slashes, double spaces.
+    ["123–45–6789", S], // en dash
+    ["123—45—6789", S], // em dash
+    ["123 - 45 - 6789", S],
+    ["123/45/6789", S],
   ])("redacts %j", (input, expected) => {
     expect(sanitize(input).sanitized).toBe(expected);
   });
@@ -68,8 +99,8 @@ describe("sanitize: SSNs", () => {
   it.each([
     "12345678", // 8 digits
     "1234567890", // 10 digits
-    "123-456-789", // wrong grouping
-    "123-45 6789", // mixed separators
+    "123-456-789", // wrong grouping (3-3-3)
+    "call 555-123-4567", // US phone number (3-3-4)
     "zip 79901",
   ])("leaves %j untouched", (input) => {
     expect(sanitize(input).sanitized).toBe(input);
@@ -89,6 +120,16 @@ describe("sanitize: evasion attempts", () => {
     const softHyphen = "­";
     const input = `4111${zwsp}1111${zwj}1111${softHyphen}1111 and 123${zwsp}45${zwsp}6789 and ja${zwsp}ne@exa${zwj}mple.com`;
     expect(sanitize(input).sanitized).toBe(`${C} and ${S} and ${E}`);
+  });
+
+  it.each([
+    ["Arabic-Indic", "١٢٣-٤٥-٦٧٨٩", "٤١١١ ١١١١ ١١١١ ١١١١"],
+    ["Extended Arabic-Indic (Persian)", "۱۲۳-۴۵-۶۷۸۹", "۴۱۱۱ ۱۱۱۱ ۱۱۱۱ ۱۱۱۱"],
+    ["Devanagari", "१२३-४५-६७८९", "४१११ ११११ ११११ ११११"],
+    ["Bengali", "১২৩-৪৫-৬৭৮৯", "৪১১১ ১১১১ ১১১১ ১১১১"],
+  ])("maps %s digits to ASCII before matching (security review)", (_script, ssn, card) => {
+    const result = sanitize(`ssn ${ssn} card ${card}`);
+    expect(result.sanitized).toBe(`ssn ${S} card ${C}`);
   });
 
   it("removes bidi override characters", () => {
@@ -138,6 +179,12 @@ describe("sanitize: ReDoS resistance", () => {
     ["almost-email", `${"a".repeat(2000)}@${"b".repeat(1990)}`],
     ["digits with separators", "1 ".repeat(2000)],
     ["only digits", "1".repeat(4000)],
+    // Code review: NFKC expands "㍿" to 4 letters, so 4000 of them become 16000.
+    ["NFKC expansion to letters", "㍿".repeat(4000)],
+    ["local parts separated by dots", "a.".repeat(8000)],
+    ["word 'at' repeated", "a at ".repeat(3200)],
+    ["word 'dot' repeated", "a dot ".repeat(2700)],
+    ["separator soup", "1 - ".repeat(4000)],
   ])("handles worst-case input quickly: %s", (_name, input) => {
     const start = performance.now();
     sanitize(input);
