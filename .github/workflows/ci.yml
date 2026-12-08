@@ -56,7 +56,7 @@ jobs:
 
       - name: Start with compose (same hardening as local)
         run: |
-          ./scripts/init-secrets.sh
+          sudo ./scripts/init-secrets.sh
           docker compose up -d --no-build
           for i in $(seq 1 30); do
             [ "$(docker inspect -f '{{.State.Health.Status}}' guardian-gateway)" = healthy ] && exit 0
@@ -83,9 +83,9 @@ jobs:
           awk -v s="$secs" 'BEGIN { exit !(s < 0.5) }' # instant, no 2 s wait
 
           # The audit log never holds the original PII in plain text.
-          docker exec guardian-gateway cat /app/data/audit-log.json > audit.json
-          jq -e 'length == 5 and all(.[]; .originalMessage.alg == "aes-256-gcm")' audit.json
-          ! grep -E 'example\.com|4111|6789' audit.json
+          docker exec guardian-gateway cat /app/data/audit-log.jsonl > audit.jsonl
+          jq -s -e 'length == 5 and all(.[]; .originalMessage.alg == "aes-256-gcm")' audit.jsonl
+          ! grep -E 'example\.com|4111|6789' audit.jsonl
           # The auditor tool can decrypt it with the key.
           docker exec guardian-gateway node dist/decrypt-audit.js > decrypted.json
           grep -q '"original": "me@example.com' decrypted.json

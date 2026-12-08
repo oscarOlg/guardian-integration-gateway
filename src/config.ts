@@ -13,7 +13,7 @@ const intFrom = (fallback: number, min: number, max: number) =>
 const envSchema = z.object({
   PORT: intFrom(8080, 1, 65535),
   HOST: z.string().min(1).default("0.0.0.0"),
-  AUDIT_LOG_PATH: z.string().min(1).default("data/audit-log.json"),
+  AUDIT_LOG_PATH: z.string().min(1).default("data/audit-log.jsonl"),
   AUDIT_ENCRYPTION_KEY: z.string().min(1).optional(),
   AUDIT_ENCRYPTION_KEY_FILE: z.string().min(1).optional(),
   MOCK_AI_LATENCY_MS: intFrom(2000, 0, 60_000),

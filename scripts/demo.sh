@@ -19,8 +19,8 @@ curl -sS "$BASE/health"; echo
 step "1-2. Sanitize PII, then the mock AI answers after ~2 s"
 post '{"userId":"user-42","message":"Hi, I am jane.doe@example.com. Card 4111 1111 1111 1111, SSN 123-45-6789, alt 987654321."}'
 
-step "Evasion: fullwidth digits and zero-width spaces are still caught"
-post "$(printf '{"userId":"user-42","message":"ssn １２３-４５-６７８９ and card 4111\\u200b1111\\u200b1111\\u200b1111"}')"
+step "Evasion: fullwidth/Arabic digits, zero-width spaces, odd separators, spelled-out email"
+post "$(printf '{"userId":"user-42","message":"ssn １２３-４５-６７８９, ١٢٣-٤٥-٦٧٨٩, card 4111\\u200b1111\\u200b1111\\u200b1111, 4111.1111.1111.1111, mail john at example dot com"}')"
 
 step "Validation: unknown fields and bad input are rejected (400)"
 post '{"userId":"user-42","message":"hi","role":"admin"}'

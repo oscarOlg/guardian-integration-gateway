@@ -1,19 +1,22 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename } from "node:fs/promises";
-import { dirname, join, basename } from "node:path";
+import { mkdir, open, readFile } from "node:fs/promises";
+import { dirname } from "node:path";
 import type { Encryptor, EncryptedPayload } from "./crypto.js";
 import type { RedactionType } from "./sanitizer.js";
 
 /**
- * Mock database: a JSON file holding an array of audit records.
+ * Mock database: an append-only JSON Lines file (one JSON audit record per
+ * line, `.jsonl`).
  *
  * - The original message is stored only encrypted (AES-256-GCM, record id as AAD).
  * - The redacted message is stored in plain text.
- * - Writes are serialized through a queue and are atomic (write a temp file,
- *   fsync, rename), so concurrent requests or a crash cannot corrupt the file.
- * - Files are created with mode 0600 (owner read/write only).
- * - A file that is not valid JSON is never overwritten: the store refuses to
- *   write so no audit history is lost silently.
+ * - Each append writes one line and fsyncs it. Existing records are never
+ *   read, rewritten or kept in memory, so memory use and write cost stay
+ *   constant however large the log grows, and old records cannot be lost
+ *   by a rewrite.
+ * - Appends are serialized through a queue so lines never interleave.
+ * - The file is created with mode 0600 (owner read/write only), its
+ *   directory with 0700.
  */
 
 export type AuditOutcome = "answered" | "ai_error" | "circuit_open";
@@ -40,9 +43,8 @@ export interface AuditLog {
   append(entry: AuditEntryInput): Promise<AuditRecord>;
 }
 
-export class JsonFileAuditStore implements AuditLog {
+export class JsonLinesAuditStore implements AuditLog {
   #queue: Promise<unknown> = Promise.resolve();
-  #records: AuditRecord[] | undefined;
 
   constructor(
     private readonly filePath: string,
@@ -57,13 +59,7 @@ export class JsonFileAuditStore implements AuditLog {
     return task;
   }
 
-  async readAll(): Promise<AuditRecord[]> {
-    await this.#queue;
-    return structuredClone(await this.#load());
-  }
-
   async #append(entry: AuditEntryInput): Promise<AuditRecord> {
-    const records = await this.#load();
     const id = randomUUID();
     const record: AuditRecord = {
       id,
@@ -74,42 +70,36 @@ export class JsonFileAuditStore implements AuditLog {
       originalMessage: this.encryptor.encrypt(entry.originalMessage, id),
       outcome: entry.outcome,
     };
-    await this.#write([...records, record]);
-    records.push(record);
-    return record;
-  }
-
-  async #load(): Promise<AuditRecord[]> {
-    if (this.#records) return this.#records;
-    let raw: string;
+    await mkdir(dirname(this.filePath), { recursive: true, mode: 0o700 });
+    const handle = await open(this.filePath, "a", 0o600);
     try {
-      raw = await readFile(this.filePath, "utf8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        this.#records = [];
-        return this.#records;
-      }
-      throw error;
-    }
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) {
-      throw new Error("Audit log file is not a JSON array");
-    }
-    this.#records = parsed as AuditRecord[];
-    return this.#records;
-  }
-
-  async #write(records: AuditRecord[]): Promise<void> {
-    const dir = dirname(this.filePath);
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-    const tmp = join(dir, `.${basename(this.filePath)}.${randomUUID()}.tmp`);
-    const handle = await open(tmp, "wx", 0o600);
-    try {
-      await handle.writeFile(`${JSON.stringify(records, null, 2)}\n`, "utf8");
+      // JSON.stringify escapes newlines inside strings, so a record is always one line.
+      await handle.appendFile(`${JSON.stringify(record)}\n`, "utf8");
       await handle.sync();
     } finally {
       await handle.close();
     }
-    await rename(tmp, this.filePath);
+    return record;
   }
+}
+
+/**
+ * Reads a JSON Lines audit log. A line that is not valid JSON (for example a
+ * partial last line after a crash) is reported by line number and skipped.
+ */
+export async function readAuditLog(
+  filePath: string,
+): Promise<{ records: AuditRecord[]; invalidLines: number[] }> {
+  const raw = await readFile(filePath, "utf8");
+  const records: AuditRecord[] = [];
+  const invalidLines: number[] = [];
+  raw.split("\n").forEach((line, index) => {
+    if (line.trim() === "") return;
+    try {
+      records.push(JSON.parse(line) as AuditRecord);
+    } catch {
+      invalidLines.push(index + 1);
+    }
+  });
+  return { records, invalidLines };
 }

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createApp, FALLBACK_MESSAGE, MAX_MESSAGE_LENGTH } from "../src/app.js";
-import { type AuditEntryInput, type AuditLog, type AuditRecord, JsonFileAuditStore } from "../src/audit-store.js";
+import { type AuditEntryInput, type AuditLog, type AuditRecord, JsonLinesAuditStore } from "../src/audit-store.js";
 import { CircuitBreaker } from "../src/circuit-breaker.js";
 import { Encryptor } from "../src/crypto.js";
 import type { Logger } from "../src/logger.js";
@@ -123,14 +123,14 @@ describe("POST /secure-inquiry: end to end with the JSON file database", () => {
 
   it("stores the original only encrypted, and it decrypts to the exact input", async () => {
     const encryptor = new Encryptor(randomBytes(32));
-    const file = join(dir, "audit-log.json");
-    const { app } = setup({ audit: new JsonFileAuditStore(file, encryptor) });
+    const file = join(dir, "audit-log.jsonl");
+    const { app } = setup({ audit: new JsonLinesAuditStore(file, encryptor) });
 
     await send(app, { userId: "user-42", message: PII_MESSAGE });
 
     const raw = await readFile(file, "utf8");
     expect(raw).not.toMatch(/jane\.doe|4111 1111|123-45-6789/);
-    const [record] = JSON.parse(raw) as AuditRecord[];
+    const [record] = raw.trim().split("\n").map((line) => JSON.parse(line) as AuditRecord);
     expect(record?.redactedMessage).toContain("<REDACTED: CREDIT_CARD>");
     expect(encryptor.decrypt(record!.originalMessage, record!.id)).toBe(PII_MESSAGE);
   });
@@ -204,6 +204,46 @@ describe("POST /secure-inquiry: input validation", () => {
     const res = await send(app, { userId: "123-45-6789 jane@example.com", message: "hi" });
     expect(res.status).toBe(400);
     expect(JSON.stringify(res.body)).not.toMatch(/6789|jane/);
+  });
+
+  it("does not echo unknown key names, which can themselves be PII (code review)", async () => {
+    const { app } = setup();
+    const res = await send(app, { userId: "u1", message: "hi", "jane@example.com": 1, "123-45-6789": 2 });
+    expect(res.status).toBe(400);
+    expect(res.body.details).toEqual([{ field: "", message: "Unknown fields are not allowed" }]);
+    expect(JSON.stringify(res.body)).not.toMatch(/jane|6789/);
+  });
+
+  it("does not echo the value for wrong types", async () => {
+    const { app } = setup();
+    const res = await send(app, { userId: 123456789, message: "hi" });
+    expect(res.status).toBe(400);
+    expect(res.body.details).toEqual([{ field: "userId", message: "Wrong type or missing" }]);
+  });
+
+  it("applies the length limit after Unicode normalization (code review: ReDoS)", async () => {
+    const { app, prompts } = setup();
+    // 1500 characters, but NFKC turns each "㍿" into 4 letters: 6000 > 4000.
+    const res = await send(app, { userId: "u1", message: "㍿".repeat(1500) });
+    expect(res.status).toBe(400);
+    expect(res.body.details[0].message).toMatch(/after Unicode normalization/);
+    expect(prompts).toHaveLength(0);
+  });
+
+  it("accepts text that stays within the limit after normalization", async () => {
+    const { app } = setup();
+    expect((await send(app, { userId: "u1", message: "㍿".repeat(1000) })).status).toBe(200);
+  });
+
+  it("redacts the new evasion forms end to end (code and security review)", async () => {
+    const { app, prompts } = setup();
+    const res = await send(app, {
+      userId: "u1",
+      message: "card 4111.1111.1111.1111, ssn ١٢٣-٤٥-٦٧٨٩, alt 123-45 6789, mail john at example dot com",
+    });
+    expect(res.status).toBe(200);
+    expect(res.body.redactions).toEqual({ EMAIL: 1, CREDIT_CARD: 1, SSN: 2 });
+    expect(prompts[0]).not.toMatch(/4111|6789|john|١٢٣/);
   });
 
   it("ignores __proto__ keys (no prototype pollution)", async () => {

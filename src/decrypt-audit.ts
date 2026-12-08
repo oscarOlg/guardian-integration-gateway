@@ -5,14 +5,13 @@
  *
  *   docker compose exec gateway node dist/decrypt-audit.js
  */
-import { readFile } from "node:fs/promises";
-import type { AuditRecord } from "./audit-store.js";
+import { readAuditLog } from "./audit-store.js";
 import { loadConfig } from "./config.js";
 import { Encryptor } from "./crypto.js";
 
 const config = loadConfig();
 const encryptor = Encryptor.fromBase64(config.encryptionKey);
-const records = JSON.parse(await readFile(config.auditLogPath, "utf8")) as AuditRecord[];
+const { records, invalidLines } = await readAuditLog(config.auditLogPath);
 
 for (const record of records) {
   let original: string;
@@ -24,4 +23,7 @@ for (const record of records) {
   process.stdout.write(
     `${JSON.stringify({ id: record.id, timestamp: record.timestamp, userId: record.userId, outcome: record.outcome, redacted: record.redactedMessage, original }, null, 2)}\n`,
   );
+}
+if (invalidLines.length > 0) {
+  process.stderr.write(`Skipped invalid lines: ${invalidLines.join(", ")}\n`);
 }

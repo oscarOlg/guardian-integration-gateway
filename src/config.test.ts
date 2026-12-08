@@ -11,7 +11,7 @@ describe("loadConfig", () => {
     const config = loadConfig({ AUDIT_ENCRYPTION_KEY: KEY });
     expect(config).toMatchObject({
       port: 8080,
-      auditLogPath: "data/audit-log.json",
+      auditLogPath: "data/audit-log.jsonl",
       encryptionKey: KEY,
       mockAi: { latencyMs: 2000, failureRate: 0, failureTrigger: undefined },
       circuit: { failureThreshold: 3, resetTimeoutMs: 30_000, callTimeoutMs: 5000 },

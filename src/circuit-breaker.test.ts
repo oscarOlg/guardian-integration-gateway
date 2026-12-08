@@ -88,6 +88,39 @@ describe("CircuitBreaker", () => {
     await expect(breaker.execute(ok)).resolves.toBe("ok");
   });
 
+  describe("stale results (code review)", () => {
+    it("a slow success that started before the circuit opened does not close it", async () => {
+      const { breaker } = makeBreaker();
+      let releaseSlow!: (v: string) => void;
+      const slow = breaker.execute(() => new Promise<string>((r) => (releaseSlow = r)));
+      for (let i = 0; i < 3; i += 1) await expect(breaker.execute(fail)).rejects.toThrow();
+      expect(breaker.state).toBe("OPEN");
+      releaseSlow("late");
+      await expect(slow).resolves.toBe("late"); // the caller still gets its answer
+      expect(breaker.state).toBe("OPEN");
+      await expect(breaker.execute(ok)).rejects.toBeInstanceOf(CircuitOpenError);
+    });
+
+    it("a slow failure from before the trial does not reopen a recovered circuit", async () => {
+      const { breaker, advance } = makeBreaker();
+      let rejectSlow!: (e: Error) => void;
+      const slow = breaker.execute(() => new Promise<string>((_, r) => (rejectSlow = r)));
+      for (let i = 0; i < 3; i += 1) await expect(breaker.execute(fail)).rejects.toThrow();
+      advance(30_000);
+      await breaker.execute(ok); // trial succeeds: CLOSED
+      rejectSlow(new Error("late"));
+      await expect(slow).rejects.toThrow("late");
+      expect(breaker.state).toBe("CLOSED");
+      expect(breaker.consecutiveFailures).toBe(0);
+    });
+
+    it("failures of calls started in the same CLOSED period still count", async () => {
+      const { breaker } = makeBreaker();
+      await Promise.allSettled([breaker.execute(fail), breaker.execute(fail), breaker.execute(fail)]);
+      expect(breaker.state).toBe("OPEN");
+    });
+  });
+
   describe("call timeout", () => {
     beforeEach(() => {
       vi.useFakeTimers();

@@ -13,6 +13,11 @@
  *
  * A call that does not settle within `callTimeoutMs` is aborted and counts as
  * a failure, so a hanging dependency cannot hold requests open forever.
+ *
+ * Stale results: every state change starts a new "generation". A call only
+ * affects the breaker if it settles in the generation it started in, so a
+ * slow call that started before the circuit opened cannot close it again,
+ * and a slow failure cannot reopen a circuit whose trial call succeeded.
  */
 
 export type CircuitState = "CLOSED" | "OPEN" | "HALF_OPEN";
@@ -44,6 +49,7 @@ export class CircuitBreaker {
   #consecutiveFailures = 0;
   #openedAt = 0;
   #trialInFlight = false;
+  #generation = 0;
   readonly #options: Required<Omit<CircuitBreakerOptions, "onStateChange">> &
     Pick<CircuitBreakerOptions, "onStateChange">;
 
@@ -66,15 +72,16 @@ export class CircuitBreaker {
 
   async execute<T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
     this.#beforeCall();
+    const generation = this.#generation;
     const isTrial = this.#state === "HALF_OPEN";
     if (isTrial) this.#trialInFlight = true;
 
     try {
       const result = await this.#withTimeout(fn);
-      this.#onSuccess();
+      this.#onSuccess(generation);
       return result;
     } catch (error) {
-      this.#onFailure();
+      this.#onFailure(generation);
       throw error;
     } finally {
       if (isTrial) this.#trialInFlight = false;
@@ -93,12 +100,14 @@ export class CircuitBreaker {
     }
   }
 
-  #onSuccess(): void {
+  #onSuccess(generation: number): void {
+    if (generation !== this.#generation) return; // stale result
     this.#consecutiveFailures = 0;
     if (this.#state !== "CLOSED") this.#transition("CLOSED");
   }
 
-  #onFailure(): void {
+  #onFailure(generation: number): void {
+    if (generation !== this.#generation) return; // stale result
     this.#consecutiveFailures += 1;
     if (
       this.#state === "HALF_OPEN" ||
@@ -138,6 +147,7 @@ export class CircuitBreaker {
   #transition(to: CircuitState): void {
     const from = this.#state;
     this.#state = to;
+    this.#generation += 1;
     this.#options.onStateChange?.(from, to);
   }
 }

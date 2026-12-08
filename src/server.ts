@@ -1,5 +1,5 @@
 import { createApp } from "./app.js";
-import { JsonFileAuditStore } from "./audit-store.js";
+import { JsonLinesAuditStore } from "./audit-store.js";
 import { CircuitBreaker } from "./circuit-breaker.js";
 import { loadConfig } from "./config.js";
 import { Encryptor } from "./crypto.js";
@@ -24,7 +24,7 @@ const breaker = new CircuitBreaker({
 const app = createApp({
   ai: createMockAi(config.mockAi),
   breaker,
-  audit: new JsonFileAuditStore(config.auditLogPath, encryptor),
+  audit: new JsonLinesAuditStore(config.auditLogPath, encryptor),
   logger,
   rateLimitPerMinute: config.rateLimitPerMinute,
 });

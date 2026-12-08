@@ -28,7 +28,7 @@ FROM ${NODE_IMAGE} AS runtime
 WORKDIR /app
 ENV NODE_ENV=production \
     PORT=8080 \
-    AUDIT_LOG_PATH=/app/data/audit-log.json
+    AUDIT_LOG_PATH=/app/data/audit-log.jsonl
 
 # The app never needs a package manager at runtime. Removing npm, corepack and
 # yarn shrinks the image and drops their bundled dependencies, which image
