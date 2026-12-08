@@ -1,0 +1,39 @@
+services:
+  gateway:
+    build: .
+    image: guardian-integration-gateway:local
+    container_name: guardian-gateway
+    ports:
+      # Bound to localhost only: the demo is not exposed to the local network.
+      - "127.0.0.1:8080:8080"
+    environment:
+      AUDIT_ENCRYPTION_KEY_FILE: /run/secrets/audit_key
+      CIRCUIT_FAILURE_THRESHOLD: "3"
+      CIRCUIT_RESET_TIMEOUT_MS: "30000"
+      # DEMO ONLY: a message containing "#fail" makes the mock AI fail, so the
+      # circuit breaker can be shown. Remove in any shared deployment: any
+      # client could use it to trip the breaker for everyone.
+      MOCK_AI_FAILURE_TRIGGER: "#fail"
+    secrets:
+      - audit_key
+    volumes:
+      - audit-data:/app/data
+    restart: unless-stopped
+    # Hardening: read-only filesystem, no Linux capabilities, no privilege escalation.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    pids_limit: 100
+
+secrets:
+  audit_key:
+    # Created by scripts/init-secrets.sh, git-ignored.
+    file: ./secrets/audit_key.txt
+
+volumes:
+  audit-data:
