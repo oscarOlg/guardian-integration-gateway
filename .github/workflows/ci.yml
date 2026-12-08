@@ -46,7 +46,7 @@ jobs:
         run: docker build -t guardian-integration-gateway:local .
 
       - name: Scan image for HIGH/CRITICAL vulnerabilities
-        uses: anchore/scan-action@v6
+        uses: anchore/scan-action@v7
         with:
           image: guardian-integration-gateway:local
           fail-build: true
