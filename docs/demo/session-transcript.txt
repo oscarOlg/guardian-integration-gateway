@@ -1,0 +1,111 @@
+Script started on 2026-12-08 21:15:42+00:00 [COMMAND="stty cols 112 rows 34; ./scripts/demo-session.sh" <not executed on terminal>]
+
+$ git log --oneline -1 && docker --version
+a550944 (HEAD -> claude/dynamic-page-renderer-plan-u7vfdw) fix(demo): read curl status lines that have no traili ng newline
+Docker version 29.9.3, build 5457199
+
+$ docker compose down -v --remove-orphans 2>/dev/null; ./scripts/init-secrets.sh
+secrets/audit_key.txt already exists; keeping it (old audit records need it to decrypt).
+
+$ docker compose --progress plain up -d --no-build
+ Network guardian-integration-gateway_default Creating 
+ Volume guardian-integration-gateway_audit-data Creating 
+ Volume guardian-integration-gateway_audit-data Created 
+ Network guardian-integration-gateway_default Created 
+ Container guardian-gateway Creating 
+ Container guardian-gateway Created 
+ Container guardian-gateway Starting 
+ Container guardian-gateway Started 
+
+$ sleep 4; docker compose ps --format 'table {{.Name}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'
+NAME               IMAGE                                STATUS                   PORTS
+guardian-gateway   guardian-integration-gateway:local   Up 6 seconds (healthy)   127.0.0.1:8080->8080/tcp
+
+$ pnpm -s test 2>&1 | tail -6
+
+ Test Files  8 passed (8)
+      Tests  131 passed (131)
+   Start at  21:15:56
+   Duration  3.68s (tests 92%, import 6%, transform 1%, worker 1%)
+
+
+$ docker compose exec -T gateway node --version; docker compose exec -T gateway id
+v24.23.0
+uid=1000(node) gid=1000(node) groups=1000(node)
+
+$ ./scripts/demo.sh
+
+== Health and circuit state
+{"status":"ok","circuit":"CLOSED"}
+
+== 1-2. Sanitize PII, then the mock AI answers after ~2 s
+HTTP 200 in 2.020922s
+{"requestId":"bb253b64-d92c-4015-b0fd-ff92e2c86d27","status":"ok","sanitizedMessage":"Hi, I am <REDACTED: EMAIL>. Card <REDACTED: CREDIT_CARD>, SSN <REDACTED: SSN>, alt <REDACTED: SSN>.","redactions":{"EMAIL":1,"CREDIT_CARD":1,"SSN":2},"answer":"Generated Answer: thanks for your inquiry. We received 99 characters."}
+
+== Evasion: fullwidth digits and zero-width spaces are still caught
+HTTP 200 in 2.010565s
+{"requestId":"a1428852-6593-4b26-862b-600ac7b9f47d","status":"ok","sanitizedMessage":"ssn <REDACTED: SSN> and card <REDACTED: CREDIT_CARD>","redactions":{"EMAIL":0,"CREDIT_CARD":1,"SSN":1},"answer":"Generated Answer: thanks for your inquiry. We received 52 characters."}
+
+== Validation: unknown fields and bad input are rejected (400)
+HTTP 400 in 0.004169s
+{"requestId":"bd231bfb-3c42-4169-baaf-9af3aff60f24","error":"Invalid request body","details":[{"field":"","message":"Unrecognized key: \"role\""}]}
+
+== 3. Twist: three AI failures in a row (each waits ~2 s)
+HTTP 503 in 2.006059s
+{"requestId":"43c45f24-2532-483a-86a1-e9d9a49d7260","status":"fallback","message":"Service Busy"}
+HTTP 503 in 2.006353s
+{"requestId":"65f0facc-ea82-4287-812c-67cee5fa5fba","status":"fallback","message":"Service Busy"}
+HTTP 503 in 2.008180s
+{"requestId":"b30658c9-119e-4b9d-944e-69e7942a3515","status":"fallback","message":"Service Busy"}
+
+== Circuit is OPEN: instant 'Service Busy', no 2 s wait
+HTTP 503 in 0.004551s
+{"requestId":"06e4f186-88fe-4f64-8730-745fe8b4a644","status":"fallback","message":"Service Busy"}
+{"status":"ok","circuit":"OPEN"}
+
+$ docker compose exec -T gateway ls -l /app/data
+total 4
+-rw-------    1 node     node          3048 Dec  8 21:16 audit-log.json
+
+$ docker compose exec -T gateway cat /app/data/audit-log.json | head -22
+[
+  {
+    "id": "c601a38c-4d22-4d6d-80ad-a60883e4bc51",
+    "timestamp": "2026-12-08T21:16:06.299Z",
+    "userId": "user-42",
+    "redactedMessage": "Hi, I am <REDACTED: EMAIL>. Card <REDACTED: CREDIT_CARD>, SSN <REDACTED: SSN>, alt <REDACTED: SSN>.",
+    "redactions": {
+      "EMAIL": 1,
+      "CREDIT_CARD": 1,
+      "SSN": 2
+    },
+    "originalMessage": {
+      "alg": "aes-256-gcm",
+      "iv": "BuWKksigGTtPveYm",
+      "tag": "8B5Hxex9nUAKUwNvQethug==",
+      "ciphertext": "0uYhHWHewd8hsNe834lpFBXvrh9N8qQ7EmDJFuSiiz9cdGhpdZUAeeYuRWyZ6K6wV9oV5jIZUGroZJzGlcyqb736zqUn8g8o5knKLufYTzbxmdJ5lISYxw=="
+    },
+    "outcome": "answered"
+  },
+  {
+    "id": "3139f48b-c962-4a3a-8c84-f15fcca2e2e1",
+    "timestamp": "2026-12-08T21:16:08.319Z",
+
+$ docker compose exec -T gateway node dist/decrypt-audit.js | head -8
+{
+  "id": "c601a38c-4d22-4d6d-80ad-a60883e4bc51",
+  "timestamp": "2026-12-08T21:16:06.299Z",
+  "userId": "user-42",
+  "outcome": "answered",
+  "redacted": "Hi, I am <REDACTED: EMAIL>. Card <REDACTED: CREDIT_CARD>, SSN <REDACTED: SSN>, alt <REDACTED: SSN>.",
+  "original": "Hi, I am jane.doe@example.com. Card 4111 1111 1111 1111, SSN 123-45-6789, alt 987654321."
+}
+
+$ docker compose logs gateway --no-log-prefix | tail -5
+{"time":"2026-12-08T21:16:10.351Z","level":"info","event":"inquiry","requestId":"43c45f24-2532-483a-86a1-e9d9a49d7260","userId":"user-42","outcome":"ai_error","circuit":"CLOSED","aiMs":2003,"redactedEmails":0,"redactedCards":0,"redactedSsns":0}
+{"time":"2026-12-08T21:16:12.364Z","level":"info","event":"inquiry","requestId":"65f0facc-ea82-4287-812c-67cee5fa5fba","userId":"user-42","outcome":"ai_error","circuit":"CLOSED","aiMs":2004,"redactedEmails":0,"redactedCards":0,"redactedSsns":0}
+{"time":"2026-12-08T21:16:14.377Z","level":"warn","event":"circuit_state_change","from":"CLOSED","to":"OPEN"}
+{"time":"2026-12-08T21:16:14.380Z","level":"info","event":"inquiry","requestId":"b30658c9-119e-4b9d-944e-69e7942a3515","userId":"user-42","outcome":"ai_error","circuit":"OPEN","aiMs":2005,"redactedEmails":0,"redactedCards":0,"redactedSsns":0}
+{"time":"2026-12-08T21:16:14.392Z","level":"info","event":"inquiry","requestId":"06e4f186-88fe-4f64-8730-745fe8b4a644","userId":"user-42","outcome":"circuit_open","circuit":"OPEN","aiMs":1,"redactedEmails":0,"redactedCards":0,"redactedSsns":0}
+
+Script done on 2026-12-08 21:16:24+00:00 [COMMAND_EXIT_CODE="0"]
