@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Lint, typecheck, tests, build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4 # version from "packageManager" in package.json
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm audit --audit-level high
+      - run: pnpm lint --max-warnings 0
+      - run: pnpm typecheck
+      - run: pnpm test:coverage
+      - run: pnpm build
+
+  docker:
+    name: Docker image, vulnerability scan, smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Build image
+        run: docker build -t guardian-integration-gateway:local .
+
+      - name: Scan image for HIGH/CRITICAL vulnerabilities
+        uses: anchore/scan-action@v6
+        with:
+          image: guardian-integration-gateway:local
+          fail-build: true
+          severity-cutoff: high
+          only-fixed: true
+          output-format: table
+
+      - name: Start with compose (same hardening as local)
+        run: |
+          ./scripts/init-secrets.sh
+          docker compose up -d --no-build
+          for i in $(seq 1 30); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' guardian-gateway)" = healthy ] && exit 0
+            sleep 2
+          done
+          docker logs guardian-gateway
+          exit 1
+
+      - name: Smoke test (redaction, encryption at rest, circuit breaker)
+        run: |
+          set -euo pipefail
+          URL=http://127.0.0.1:8080/secure-inquiry
+          post() { curl -sS -o body.json -w '%{http_code} %{time_total}\n' -X POST "$URL" -H 'Content-Type: application/json' -d "$1"; }
+
+          read -r code _ < <(post '{"userId":"ci","message":"me@example.com 4111 1111 1111 1111 123-45-6789"}')
+          test "$code" = 200
+          jq -e '.sanitizedMessage == "<REDACTED: EMAIL> <REDACTED: CREDIT_CARD> <REDACTED: SSN>"' body.json
+
+          for i in 1 2 3; do read -r code _ < <(post '{"userId":"ci","message":"#fail"}'); test "$code" = 503; done
+
+          read -r code secs < <(post '{"userId":"ci","message":"hello"}')
+          test "$code" = 503
+          jq -e '.message == "Service Busy"' body.json
+          awk -v s="$secs" 'BEGIN { exit !(s < 0.5) }' # instant, no 2 s wait
+
+          # The audit log never holds the original PII in plain text.
+          docker exec guardian-gateway cat /app/data/audit-log.json > audit.json
+          jq -e 'length == 5 and all(.[]; .originalMessage.alg == "aes-256-gcm")' audit.json
+          ! grep -E 'example\.com|4111|6789' audit.json
+          # The auditor tool can decrypt it with the key.
+          docker exec guardian-gateway node dist/decrypt-audit.js > decrypted.json
+          grep -q '"original": "me@example.com' decrypted.json
+
+      - if: failure()
+        run: docker logs guardian-gateway
+
+  secrets:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan full git history for secrets
+        run: docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.24.3 git /repo --redact -v

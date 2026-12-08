@@ -1,0 +1,8 @@
+# Only what the build needs. Never send secrets, data or git history to the daemon.
+*
+!package.json
+!pnpm-lock.yaml
+!tsconfig.json
+!tsconfig.build.json
+!src/
+src/**/*.test.ts

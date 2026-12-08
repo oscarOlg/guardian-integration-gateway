@@ -1,0 +1,16 @@
+node_modules/
+dist/
+coverage/
+test-results/
+
+# Runtime data (audit log) and secrets: never commit
+data/
+secrets/*
+!secrets/.gitkeep
+.env
+.env*.local
+
+.DS_Store
+*.pem
+npm-debug.log*
+pnpm-debug.log*
